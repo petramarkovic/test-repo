@@ -1,0 +1,84 @@
+name: Update changelog from feature PRs
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set version + date
+        id: meta
+        run: |
+          echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+          echo "date=$(date +%F)" >> $GITHUB_OUTPUT
+
+      - name: Get previous tag
+        id: prev
+        run: |
+          prev=$(git tag --sort=-creatordate | grep '^v' | grep -v "^${GITHUB_REF_NAME}$" | head -n 1)
+          echo "prev=$prev" >> $GITHUB_OUTPUT
+
+      - name: Build changelog entry from merged feature PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DATE: ${{ steps.meta.outputs.date }}
+          PREV_TAG: ${{ steps.prev.outputs.prev }}
+          CUR_TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+
+          # Find merge base (range) - if no previous tag, use initial commit
+          if [ -z "$PREV_TAG" ]; then
+            RANGE=$(git rev-list --max-parents=0 HEAD)..$CUR_TAG
+          else
+            RANGE="$PREV_TAG..$CUR_TAG"
+          fi
+
+          # List merged PRs in this range that have label "feature"
+          # We match PR numbers from merge commits like "Merge pull request #123"
+          PRS=$(git log --merges --pretty=%s $RANGE | sed -n 's/.*#\([0-9]\+\).*/\1/p' | sort -u)
+
+          FEATURES=""
+          for pr in $PRS; do
+            labels=$(gh pr view "$pr" --json labels --jq '.labels[].name' || true)
+            echo "$labels" | grep -qi '^feature$' || continue
+            title=$(gh pr view "$pr" --json title --jq '.title' || true)
+            [ -n "$title" ] && FEATURES="${FEATURES}\n- Feature: ${title}"
+          done
+
+          if [ -z "$FEATURES" ]; then
+            FEATURES="\n- Feature: (no labeled feature PRs)"
+          fi
+
+          ENTRY="[$VERSION] – $DATE\n$FEATURES\n\n"
+
+          # Create file if missing
+          if [ ! -f CHANGELOG.md ]; then
+            printf "# Changelog\n\n" > CHANGELOG.md
+          fi
+
+          # Insert at top (after first heading line)
+          awk -v entry="$ENTRY" '
+            NR==1 {print; print ""; print entry; next}
+            {print}
+          ' CHANGELOG.md > CHANGELOG.tmp && mv CHANGELOG.tmp CHANGELOG.md
+
+      - name: Commit CHANGELOG.md
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add CHANGELOG.md
+          git commit -m "chore: update changelog for ${{ github.ref_name }}" || exit 0
+          git push
